@@ -87,6 +87,11 @@ define_class!(
             toggle_screen();
         }
 
+        #[unsafe(method(auto:))]
+        fn auto(&self, _sender: &NSObject) {
+            set_auto(!state().auto_record.is_set());
+        }
+
         /// The pill's Stop: only ever stops, so a late second click can't start a new recording.
         #[unsafe(method(stop:))]
         fn stop(&self, _sender: &NSObject) {
@@ -305,6 +310,15 @@ fn menu(mtm: MainThreadMarker, handler: &Handler, rows: &[Row]) -> Retained<NSMe
                 unsafe { item.setTarget(Some(handler)) };
                 item.setTag(picks.len() as isize);
                 picks.push(Pick::Never(app.clone()));
+            }
+            Row::Auto(on) => {
+                let item = add("Auto-record calls", Some(sel!(auto:)), ns_string!(""));
+                unsafe { item.setTarget(Some(handler)) };
+                item.setState(if *on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
             }
             Row::Dictation(label) => unsafe {
                 add(label, Some(sel!(dictation:)), ns_string!("")).setTarget(Some(handler))
