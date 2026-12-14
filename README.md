@@ -31,7 +31,7 @@ no usage limits, no cloud.
 
 - Audio, transcripts, notes and screen activity are **plain files in `~/merkwerk`**. Nothing is
   uploaded anywhere.
-- Speech recognition runs locally (Parakeet or whisper). Notes are written by a local LLM through
+- Speech recognition runs locally (Parakeet, Cohere Transcribe 2 or whisper). Notes are written by a local LLM through
   Ollama (default) or LM Studio.
 - merkwerk makes exactly two kinds of network requests: the **one-time model download** from
   Hugging Face (`merkwerk model`), and calls to **the LLM endpoint you configure**, which is
@@ -47,7 +47,7 @@ no usage limits, no cloud.
 | **Always visible, never in the way** | While recording, a small floating pill shows a breathing dot and the time on every desktop; hover it for the app and **Stop**, drag it wherever you like. The Dock icon carries a `REC` badge and the menu bar shows a timer. |
 | **Call detection** | Notices when Zoom, Meet, Teams, Slack, FaceTime or any other app starts using the microphone, without bots joining your call. |
 | **Both sides of the call** | Records your microphone as `me` and the system audio as `them`; in a 1:1 with a calendar invite, `them` carries the other person's name. |
-| **Local transcription** | NVIDIA Parakeet TDT 0.6B v3 (25 languages, punctuation, automatic language detection) or whisper (large-v3-turbo or large-v2). Silero VAD filters silence so the models don't invent text. Live, in 30 second chunks. |
+| **Local transcription** | NVIDIA Parakeet TDT 0.6B v3 (25 languages, punctuation, automatic language detection), Cohere Transcribe 2 (14 languages, punctuation, automatic language detection) or whisper (large-v3-turbo or large-v2). Silero VAD filters silence so the models don't invent text. Live, in 30 second chunks. |
 | **Meeting notes** | Next steps with owners and dates first, then decisions and short topic sections, in English, from any OpenAI-compatible LLM. The calendar event names the meeting and its invitees. |
 | **Ask** | Chat with a meeting while it runs or afterwards: "What did I miss?", "My action items", answers cite timestamps. Works for a day's work log too. |
 | **Screen activity** | Reads the text of the window you are working in through macOS Accessibility: app, window title, URL, content. No screenshots, no OCR. |
@@ -168,7 +168,7 @@ still caught. A recording in which nobody said anything is deleted.
 
 Pick both models from the Dock or menu bar menu, no restart needed:
 
-- **Speech model**: Parakeet v3 (fastest, 25 languages) or Whisper large-v3-turbo / large-v2 (99 languages; v2 is slower but often more accurate).
+- **Speech model**: Parakeet v3 (fastest, 25 languages), Cohere Transcribe 2 (most accurate, 14 languages, 3 GB download) or Whisper large-v3-turbo / large-v2 (99 languages; v2 is slower but often more accurate).
   A model you have not used yet is downloaded in the background when you pick it; the next
   recording uses it.
 - **Notes server**: Ollama or LM Studio; the choice is saved in `~/merkwerk/settings.json`.
@@ -264,7 +264,7 @@ live as plain lists in `~/merkwerk/context.md` (all meetings) and `context.md` i
 ## How it works
 
 ```
- microphone ─┐                       ┌─ Silero VAD ─ Parakeet / whisper ─ transcript.jsonl
+ microphone ─┐                       ┌─ Silero VAD ─ Parakeet / Cohere / whisper ─ transcript.jsonl
              ├─ 16 kHz mono ─ wav ───┤                                            │
  system out ─┘   (CoreAudio tap)     └─────────────────────────── LLM ─ summary.md ┘
 
@@ -331,7 +331,7 @@ override both, but only reach the app if set with `launchctl setenv`.
 | Variable | Default |
 |---|---|
 | `MERKWERK_DIR` | `~/merkwerk` |
-| `MERKWERK_ENGINE` | `parakeet` (or `whisper`, `whisper-v2`; also selectable in the menu) |
+| `MERKWERK_ENGINE` | `parakeet` (or `cohere`, `whisper`, `whisper-v2`; also selectable in the menu) |
 | `MERKWERK_MODEL` | `$MERKWERK_DIR/models/ggml-large-v3-turbo-q5_0.bin` (whisper) |
 | `MERKWERK_LANG` | whisper only: `en,de` (candidate languages per utterance) |
 | `MERKWERK_LLM_URL` | `http://localhost:11434/v1/chat/completions` (overrides the Notes server menu choice) |
@@ -380,6 +380,7 @@ Face, and they keep their own licenses:
 | Model | Author | License | Source |
 |---|---|---|---|
 | Parakeet TDT 0.6B v3 | NVIDIA | [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) | [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), used as the int8 ONNX conversion by [istupakov/parakeet-tdt-0.6b-v3-onnx](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) (CC-BY-4.0) |
+| Cohere Transcribe 2 (2B) | Cohere Labs | Apache-2.0 | [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0), used as the int8 ONNX export by [altunenes/parakeet-rs](https://huggingface.co/altunenes/parakeet-rs/tree/main/cohere-transcribe-2.0) (Apache-2.0) |
 | Whisper large-v3-turbo / large-v2 (ggml) | OpenAI, converted by the whisper.cpp project | MIT | [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp) |
 | Silero VAD v5 (ggml) | Silero Team, converted by ggml-org | MIT | [ggml-org/whisper-vad](https://huggingface.co/ggml-org/whisper-vad) |
 

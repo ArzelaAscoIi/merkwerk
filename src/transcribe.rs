@@ -1,15 +1,17 @@
-//! Local speech-to-text: Parakeet TDT 0.6B v3 (ONNX, default) or whisper.cpp (Metal).
-//! Silero VAD picks the speech first in both cases.
+//! Local speech-to-text: Parakeet TDT 0.6B v3 (ONNX, default), Cohere Transcribe 2 (ONNX) or
+//! whisper.cpp (Metal). Silero VAD picks the speech first in all cases.
 
 use crate::{
     audio::Source,
-    config::{Config, MODEL_URL, MODEL_V2_URL, PARAKEET_FILES, PARAKEET_URL, VAD_URL},
+    config::{COHERE_FILES, COHERE_URL, Config, MODEL_URL, MODEL_V2_URL, PARAKEET_FILES, PARAKEET_URL, VAD_URL},
     state::AppState,
     store::Segment,
 };
 use anyhow::{Context, Result, bail};
 use parakeet_rs::ort::environment::Environment;
-use parakeet_rs::{ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber as _};
+use parakeet_rs::{
+    CohereASR, ExecutionConfig, ParakeetTDT, TimestampMode, Transcriber as _, TranscriptMode, TranscriptionResult,
+};
 use std::{fs, io, path::Path, sync::OnceLock};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext, WhisperVadContextParams,
@@ -38,6 +40,8 @@ pub struct Transcriber {
 enum Engine {
     /// Detects the language itself (25 European languages) and predicts punctuation.
     Parakeet(Box<ParakeetTDT>),
+    /// Cohere Transcribe 2 (2B, int8): 14 languages, detected per utterance, with punctuation.
+    Cohere(Box<CohereASR>),
     Whisper {
         ctx: WhisperContext,
         /// Candidate languages; with several, each utterance gets the most likely one of them.
@@ -58,6 +62,10 @@ impl Transcriber {
                 ParakeetTDT::from_pretrained(&cfg.parakeet, Some(ExecutionConfig::new().with_environment(ort_env()?)))
                     .with_context(|| format!("loading Parakeet from {}", cfg.parakeet.display()))?,
             )),
+            "cohere" => Engine::Cohere(Box::new(
+                CohereASR::from_pretrained(&cfg.cohere, Some(ExecutionConfig::new().with_environment(ort_env()?)))
+                    .with_context(|| format!("loading Cohere Transcribe from {}", cfg.cohere.display()))?,
+            )),
             engine @ ("whisper" | "whisper-v2") => {
                 let model = if engine == "whisper" { &cfg.model } else { &cfg.model_v2 };
                 Engine::Whisper {
@@ -66,7 +74,7 @@ impl Transcriber {
                     langs: cfg.lang.split(',').map(|l| l.trim().to_string()).collect(),
                 }
             }
-            other => bail!("unknown MERKWERK_ENGINE {other:?}, use parakeet, whisper or whisper-v2"),
+            other => bail!("unknown MERKWERK_ENGINE {other:?}, use parakeet, cohere, whisper or whisper-v2"),
         };
         let vad = WhisperVadContext::new(&cfg.vad.to_string_lossy(), WhisperVadContextParams::default())
             .with_context(|| format!("loading VAD model {}", cfg.vad.display()))?;
@@ -91,7 +99,17 @@ impl Transcriber {
                 let at = offset + from as f64 / 16_000.0;
                 let region = &samples[from..to];
                 out.extend(match &mut self.engine {
-                    Engine::Parakeet(model) => parakeet(model, source, at, region)?,
+                    Engine::Parakeet(model) => segments(
+                        model.transcribe_samples(region.to_vec(), 16_000, 1, Some(TimestampMode::Sentences))?,
+                        source,
+                        at,
+                    ),
+                    // Verbatim: the transcript stays raw, the notes step cleans up.
+                    Engine::Cohere(model) => segments(
+                        model.transcribe(region, None, TranscriptMode::Verbatim, Some(TimestampMode::Sentences))?,
+                        source,
+                        at,
+                    ),
                     Engine::Whisper { ctx, langs } => whisper(ctx, langs, source, at, region)?,
                 });
             }
@@ -100,9 +118,9 @@ impl Transcriber {
     }
 }
 
-fn parakeet(model: &mut ParakeetTDT, source: Source, offset: f64, samples: &[f32]) -> Result<Vec<Segment>> {
-    let result = model.transcribe_samples(samples.to_vec(), 16_000, 1, Some(TimestampMode::Sentences))?;
-    Ok(result
+/// Sentence-timed tokens as segments starting `offset` seconds into the meeting.
+fn segments(result: TranscriptionResult, source: Source, offset: f64) -> Vec<Segment> {
+    result
         .tokens
         .into_iter()
         .map(|t| (t.start, t.end, t.text.trim().to_string()))
@@ -113,7 +131,7 @@ fn parakeet(model: &mut ParakeetTDT, source: Source, offset: f64, samples: &[f32
             end: offset + end as f64,
             text,
         })
-        .collect())
+        .collect()
 }
 
 fn whisper(
@@ -181,6 +199,10 @@ fn model_files(cfg: &Config, engine: &str) -> Vec<(std::path::PathBuf, String)> 
     match engine {
         "whisper" => vec![(cfg.model.clone(), MODEL_URL.into())],
         "whisper-v2" => vec![(cfg.model_v2.clone(), MODEL_V2_URL.into())],
+        "cohere" => COHERE_FILES
+            .iter()
+            .map(|f| (cfg.cohere.join(f), format!("{COHERE_URL}/{f}")))
+            .collect(),
         _ => PARAKEET_FILES
             .iter()
             .map(|f| (cfg.parakeet.join(f), format!("{PARAKEET_URL}/{f}")))
