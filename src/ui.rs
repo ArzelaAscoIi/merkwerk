@@ -45,8 +45,9 @@ fn state() -> &'static Arc<AppState> {
 }
 
 /// Speech engines offered in the menu: id and label.
-const ENGINES: [(&str, &str); 3] = [
+const ENGINES: [(&str, &str); 4] = [
     ("parakeet", "Parakeet v3 (25 languages, fastest)"),
+    ("cohere", "Cohere Transcribe 2 (14 languages, most accurate, 3 GB)"),
     ("whisper", "Whisper large-v3-turbo (99 languages)"),
     (
         "whisper-v2",

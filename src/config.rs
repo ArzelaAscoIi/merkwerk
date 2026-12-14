@@ -7,6 +7,8 @@ pub struct Config {
     pub root: PathBuf,
     /// Parakeet TDT 0.6B v3 ONNX directory.
     pub parakeet: PathBuf,
+    /// Cohere Transcribe 2 ONNX directory (int8 encoder/decoder + alignment head).
+    pub cohere: PathBuf,
     /// whisper.cpp ggml model file.
     pub model: PathBuf,
     /// whisper large-v2 ggml model, next to `model`; slower than turbo, often more accurate.
@@ -29,6 +31,18 @@ pub struct Config {
 pub const PARAKEET_URL: &str = "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
 /// int8 exports: about a quarter of the fp32 size at near-identical accuracy.
 pub const PARAKEET_FILES: [&str; 3] = ["encoder-model.int8.onnx", "decoder_joint-model.int8.onnx", "vocab.txt"];
+pub const COHERE_URL: &str = "https://huggingface.co/altunenes/parakeet-rs/resolve/main/cohere-transcribe-2.0";
+/// int8 encoder/decoder (~3.1 GB); the alignment head (fp32 only) gives the sentence times.
+pub const COHERE_FILES: [&str; 8] = [
+    "encoder_model_quantized.onnx",
+    "encoder_model_quantized.onnx.data",
+    "decoder_model_merged_quantized.onnx",
+    "decoder_model_merged_quantized.onnx.data",
+    "tokenizer.json",
+    "alignment_head.onnx",
+    "alignment_head.onnx_data",
+    "alignment_tokenizer.json",
+];
 pub const VAD_URL: &str = "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
 pub const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
 pub const MODEL_V2_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v2-q5_0.bin";
@@ -62,6 +76,7 @@ impl Config {
                 .filter(|v| !v.is_empty()),
             vad: model.with_file_name("ggml-silero-v5.1.2.bin"),
             parakeet: model.with_file_name("parakeet-tdt-0.6b-v3"),
+            cohere: model.with_file_name("cohere-transcribe-2.0"),
             model_v2: model.with_file_name("ggml-large-v2-q5_0.bin"),
             model,
             lang: var("MERKWERK_LANG").unwrap_or_else(|| "en,de".into()),
@@ -96,7 +111,7 @@ pub fn home() -> PathBuf {
 }
 
 impl Config {
-    /// Speech-to-text engine, `parakeet`, `whisper` or `whisper-v2`: env var, else the menu choice, else parakeet.
+    /// Speech-to-text engine, `parakeet`, `cohere`, `whisper` or `whisper-v2`: env var, else the menu choice, else parakeet.
     pub fn engine(&self) -> String {
         chosen(&self.root, "MERKWERK_ENGINE", "engine", "parakeet")
     }
