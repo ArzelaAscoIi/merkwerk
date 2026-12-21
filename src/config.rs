@@ -121,6 +121,16 @@ impl Config {
         }
     }
 
+    /// obs-websocket address for the camera watermark: `MERKWERK_OBS` (host:port), else OBS's default.
+    pub fn obs_addr(&self) -> String {
+        chosen(&self.root, "MERKWERK_OBS", "obs", "127.0.0.1:4455")
+    }
+
+    /// obs-websocket password: `MERKWERK_OBS_PASSWORD`, else settings.json `obs_password`, else none.
+    pub fn obs_password(&self) -> String {
+        chosen(&self.root, "MERKWERK_OBS_PASSWORD", "obs_password", "")
+    }
+
     /// OpenAI-compatible model list (`GET /v1/models`) of the notes server.
     pub fn models_url(&self) -> Option<String> {
         let url = self.llm_url();

@@ -71,6 +71,8 @@ pub fn record(
     let mut capture = audio::start(tx, &state.audio_level)?;
     let meta = store.create(title, app)?;
     eprintln!("recording -> {}", store.dir(&meta.id).display());
+    // Hidden again when this function returns, whether the recording ends or fails.
+    let _watermark = crate::obs::Watermark::on(cfg);
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
     let worker = {

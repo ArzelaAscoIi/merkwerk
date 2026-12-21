@@ -6,6 +6,7 @@ mod dictate;
 mod mcp;
 mod models;
 mod notes;
+mod obs;
 mod platform;
 mod session;
 mod setup;
