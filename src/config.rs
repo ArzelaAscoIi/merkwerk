@@ -121,6 +121,28 @@ impl Config {
         }
     }
 
+    /// "merkwerk is transcribing" over the camera through OBS while recording: `MERKWERK_WATERMARK`
+    /// (0 or 1), else the menu choice, else off.
+    pub fn watermark(&self) -> bool {
+        match std::env::var("MERKWERK_WATERMARK").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => setting(&self.root, "watermark")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    /// The watermark's text: settings.json `watermark_text`, else the default.
+    pub fn watermark_text(&self) -> String {
+        chosen(
+            &self.root,
+            "MERKWERK_WATERMARK_TEXT",
+            "watermark_text",
+            "merkwerk is transcribing this call",
+        )
+    }
+
     /// obs-websocket address for the camera watermark: `MERKWERK_OBS` (host:port), else OBS's default.
     pub fn obs_addr(&self) -> String {
         chosen(&self.root, "MERKWERK_OBS", "obs", "127.0.0.1:4455")

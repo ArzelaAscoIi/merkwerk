@@ -13,7 +13,6 @@ use tungstenite::{Message, WebSocket};
 
 /// The OBS source merkwerk shows and hides; move or restyle it in OBS, merkwerk only toggles it.
 const SOURCE: &str = "merkwerk";
-const TEXT: &str = "merkwerk is transcribing this call";
 #[cfg(windows)]
 const TEXT_KIND: &str = "text_gdiplus_v3";
 #[cfg(not(windows))]
@@ -23,23 +22,28 @@ const TEXT_KIND: &str = "text_ft2_source_v2";
 pub struct Watermark {
     addr: String,
     password: String,
+    text: String,
 }
 
 impl Watermark {
-    pub fn on(cfg: &crate::config::Config) -> Self {
+    /// None when the watermark is off in the menu.
+    pub fn on(cfg: &crate::config::Config) -> Option<Self> {
         let w = Watermark {
             addr: cfg.obs_addr(),
             password: cfg.obs_password(),
+            text: cfg.watermark_text(),
         };
-        w.set(true);
-        w
+        cfg.watermark().then(|| {
+            w.set(true);
+            w
+        })
     }
 
     fn set(&self, on: bool) {
         // ponytail: one thread per toggle; a hide could overtake a slow show only if OBS takes >2s.
-        let (addr, password) = (self.addr.clone(), self.password.clone());
+        let (addr, password, text) = (self.addr.clone(), self.password.clone(), self.text.clone());
         std::thread::spawn(move || {
-            if let Err(e) = set(&addr, &password, on) {
+            if let Err(e) = set(&addr, &password, &text, on) {
                 eprintln!("obs watermark: {e:#}");
             }
         });
@@ -54,7 +58,7 @@ impl Drop for Watermark {
 
 type Ws = WebSocket<TcpStream>;
 
-fn set(addr: &str, password: &str, on: bool) -> Result<()> {
+fn set(addr: &str, password: &str, text: &str, on: bool) -> Result<()> {
     let tcp = match TcpStream::connect_timeout(&addr.parse()?, Duration::from_secs(1)) {
         Ok(t) => t,
         Err(_) => return Ok(()), // OBS not running or its websocket server off: nothing to do.
@@ -67,7 +71,7 @@ fn set(addr: &str, password: &str, on: bool) -> Result<()> {
             .as_str()
             .context("no current scene")?
             .to_string();
-        show(&mut ws, &scene)
+        show(&mut ws, &scene, text)
     } else {
         // Every scene: the user may have switched scenes during the call.
         for scene in request(&mut ws, "GetSceneList", json!({}))?["scenes"]
@@ -93,8 +97,8 @@ fn set(addr: &str, password: &str, on: bool) -> Result<()> {
     }
 }
 
-/// Enables the source in `scene`, adding it there (and creating it on first use) if missing.
-fn show(ws: &mut Ws, scene: &str) -> Result<()> {
+/// Enables the source in `scene` and sets its text, adding it there (and creating it on first use) if missing.
+fn show(ws: &mut Ws, scene: &str, text: &str) -> Result<()> {
     if let Ok(item) = request(ws, "GetSceneItemId", json!({"sceneName": scene, "sourceName": SOURCE})) {
         let id = &item["sceneItemId"];
         request(
@@ -106,10 +110,15 @@ fn show(ws: &mut Ws, scene: &str) -> Result<()> {
     }
     let add = json!({"sceneName": scene, "sourceName": SOURCE, "sceneItemEnabled": true});
     if request(ws, "CreateSceneItem", add).is_ok() {
+        request(
+            ws,
+            "SetInputSettings",
+            json!({"inputName": SOURCE, "inputSettings": {"text": text}}),
+        )?;
         return Ok(());
     }
     let settings = json!({
-        "text": TEXT,
+        "text": text,
         "font": {"face": "Helvetica", "size": 48, "style": "Bold", "flags": 1},
         "outline": true,
         "drop_shadow": true,
@@ -220,7 +229,7 @@ mod tests {
             seen
         });
         for on in [true, false, true] {
-            set(&addr, "pw", on).unwrap();
+            set(&addr, "pw", "hi", on).unwrap();
         }
         let seen = server.join().unwrap();
         let toggles: Vec<_> = seen.iter().filter(|s| !s.ends_with("null")).cloned().collect();
@@ -238,6 +247,6 @@ mod tests {
     #[test]
     fn no_obs_is_fine() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        set(&port.to_string(), "", true).unwrap();
+        set(&port.to_string(), "", "hi", true).unwrap();
     }
 }
