@@ -406,7 +406,10 @@ pub fn run(cfg: Config, store: Store, shared: Arc<AppState>) -> ! {
                 }
                 Some(Action::Open(path)) => open(path),
                 Some(Action::Pick(p)) => pick(p.clone()),
-                Some(Action::Quit) => std::process::exit(0),
+                Some(Action::Quit) => {
+                    crate::obs::finish();
+                    std::process::exit(0)
+                }
                 None => {}
             }
         }
