@@ -20,12 +20,14 @@ use std::{
 };
 use tungstenite::{Message, WebSocket};
 
-/// The OBS source merkwerk shows and hides; move or restyle it in OBS, merkwerk only toggles it.
+/// The OBS source merkwerk shows and hides; move or restyle it in OBS, merkwerk only sets its text.
 const SOURCE: &str = "merkwerk";
 #[cfg(windows)]
 const TEXT_KIND: &str = "text_gdiplus_v3";
 #[cfg(not(windows))]
 const TEXT_KIND: &str = "text_ft2_source_v2";
+/// Between attempts to hide a watermark while OBS can't be reached.
+const RETRY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 
 #[derive(Clone)]
 struct Obs {
@@ -42,14 +44,32 @@ enum Job {
 }
 
 /// One worker runs all jobs in order, so a hide never overtakes its show and the recording waits
-/// for neither.
+/// for neither. A watermark OBS showed is hidden again even if OBS is away when the recording ends:
+/// it saves the source as visible, so it would be back in the next, unrecorded call.
 static WORKER: LazyLock<Sender<Job>> = LazyLock::new(|| {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        for job in rx {
+        let mut visible = false;
+        let mut retry: Option<Obs> = None;
+        loop {
+            let job = match &retry {
+                Some(obs) => rx.recv_timeout(RETRY).unwrap_or_else(|_| Job::Hide(obs.clone())),
+                None => match rx.recv() {
+                    Ok(job) => job,
+                    Err(_) => return,
+                },
+            };
             let res = match job {
-                Job::Show(obs) => show(&obs),
-                Job::Hide(obs) => hide(&obs),
+                Job::Show(obs) => {
+                    retry = None;
+                    show(&obs).map(|reached| visible |= reached)
+                }
+                Job::Hide(obs) => {
+                    let res = hide(&obs);
+                    visible &= !matches!(res, Ok(true));
+                    retry = visible.then_some(obs);
+                    res.map(|_| ())
+                }
                 Job::Done(_) => Ok(()),
             };
             if let Err(e) = res {
@@ -60,8 +80,17 @@ static WORKER: LazyLock<Sender<Job>> = LazyLock::new(|| {
     tx
 });
 
-/// Where the watermark was shown and still has to be hidden.
-static SHOWN: LazyLock<Shared<Option<Obs>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct State {
+    /// Where the watermark was shown and still has to be hidden.
+    shown: Option<Obs>,
+    /// The process is exiting: nothing may be shown anymore.
+    closing: bool,
+}
+
+/// Jobs are queued while holding this, so a recording that starts during a quit can't slip its show
+/// in behind the hide.
+static STATE: LazyLock<Shared<State>> = LazyLock::new(Default::default);
 
 /// Shows the watermark now and hides it when dropped, also when the recording fails.
 pub struct Watermark;
@@ -79,15 +108,19 @@ impl Watermark {
     }
 
     fn show(obs: Obs) -> Self {
-        SHOWN.set(Some(obs.clone()));
-        let _ = WORKER.send(Job::Show(obs));
+        let mut state = STATE.lock();
+        if !state.closing {
+            state.shown = Some(obs.clone());
+            let _ = WORKER.send(Job::Show(obs));
+        }
         Watermark
     }
 }
 
 impl Drop for Watermark {
     fn drop(&mut self) {
-        if let Some(obs) = SHOWN.lock().take() {
+        let mut state = STATE.lock();
+        if let Some(obs) = state.shown.take() {
             let _ = WORKER.send(Job::Hide(obs));
         }
     }
@@ -96,7 +129,13 @@ impl Drop for Watermark {
 /// Call before the process exits: hides a watermark that is still on (exiting skips `Drop`) and
 /// waits for OBS, at most 5 s.
 pub fn finish() {
+    STATE.lock().closing = true;
     drop(Watermark);
+    wait();
+}
+
+/// Waits until the worker did everything queued so far, at most 5 s.
+fn wait() {
     let (tx, rx) = mpsc::channel();
     let _ = WORKER.send(Job::Done(tx));
     let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -104,7 +143,7 @@ pub fn finish() {
 
 type Ws = WebSocket<TcpStream>;
 
-/// None when OBS is not running or its websocket server is off: nothing to do then.
+/// None when OBS is not running or its websocket server is off.
 fn connect(obs: &Obs) -> Result<Option<Ws>> {
     let addr = &obs.addr;
     let Some(tcp) = addr
@@ -120,73 +159,71 @@ fn connect(obs: &Obs) -> Result<Option<Ws>> {
     Ok(Some(ws))
 }
 
-/// Hides the source in every scene: the user may have switched scenes during the call.
-fn hide(obs: &Obs) -> Result<()> {
-    let Some(mut ws) = connect(obs)? else { return Ok(()) };
+/// Hides the source in every scene: the user may have switched scenes during the call. False when
+/// OBS can't be reached.
+fn hide(obs: &Obs) -> Result<bool> {
+    let Some(mut ws) = connect(obs)? else { return Ok(false) };
     let scenes = must(&mut ws, "GetSceneList", json!({}))?;
+    let mut res = Ok(true);
     for scene in scenes["scenes"].as_array().into_iter().flatten() {
         let name = scene["sceneName"].as_str().unwrap_or_default();
-        if let Err(e) = hide_in(&mut ws, name) {
-            eprintln!("obs watermark: scene {name}: {e:#}");
-            // The connection failed; the other scenes get a new one.
-            match connect(obs)? {
-                Some(new) => ws = new,
-                None => return Ok(()),
+        // Once more over a new connection when the first one fails; then on to the other scenes.
+        for last in [false, true] {
+            let Err(e) = toggle(&mut ws, name, false) else { break };
+            let Some(new) = connect(obs)? else { return Ok(false) };
+            ws = new;
+            if last {
+                res = Err(e.context(format!("scene {name}")));
             }
         }
     }
-    Ok(())
+    res
 }
 
-/// Hides every copy of the source in `scene`. An error means the connection is unusable; what OBS
-/// refuses is only logged.
-fn hide_in(ws: &mut Ws, scene: &str) -> Result<()> {
-    let items = match request(ws, "GetSceneItemList", json!({"sceneName": scene}))? {
-        Ok(d) => d,
-        Err(e) => {
+/// Turns every copy of the source in `scene` on or off, also inside groups; returns how many there
+/// are. An error means the connection is unusable; what OBS refuses is only logged.
+fn toggle(ws: &mut Ws, scene: &str, on: bool) -> Result<usize> {
+    let mut found = 0;
+    let mut todo = vec![("GetSceneItemList", scene.to_string())];
+    while let Some((list, parent)) = todo.pop() {
+        let items = request(ws, list, json!({"sceneName": parent}))?.unwrap_or_else(|e| {
             eprintln!("obs watermark: {e}");
-            return Ok(());
-        }
-    };
-    for item in items["sceneItems"].as_array().into_iter().flatten() {
-        if item["sourceName"] != SOURCE {
-            continue;
-        }
-        let off = json!({"sceneName": scene, "sceneItemId": item["sceneItemId"], "sceneItemEnabled": false});
-        if let Err(e) = request(ws, "SetSceneItemEnabled", off)? {
-            eprintln!("obs watermark: {e}");
+            Value::Null
+        });
+        for item in items["sceneItems"].as_array().into_iter().flatten() {
+            let name = item["sourceName"].as_str().unwrap_or_default();
+            if item["isGroup"] == true {
+                todo.push(("GetGroupSceneItemList", name.to_string()));
+            } else if name == SOURCE {
+                found += 1;
+                let set = json!({"sceneName": parent, "sceneItemId": item["sceneItemId"], "sceneItemEnabled": on});
+                if let Err(e) = request(ws, "SetSceneItemEnabled", set)? {
+                    eprintln!("obs watermark: {e}");
+                }
+            }
         }
     }
-    Ok(())
+    Ok(found)
 }
 
-/// Enables the source in the current scene, adding it there (and creating it on first use) if missing.
-fn show(obs: &Obs) -> Result<()> {
-    let Some(mut ws) = connect(obs)? else { return Ok(()) };
+/// Enables the source in the current scene and sets its text, adding it there (and creating it on
+/// first use) if missing. False when OBS can't be reached.
+fn show(obs: &Obs) -> Result<bool> {
+    let Some(mut ws) = connect(obs)? else { return Ok(false) };
     let ws = &mut ws;
     let text = &obs.text;
     let current = must(ws, "GetCurrentProgramScene", json!({}))?;
     let scene = current["currentProgramSceneName"]
         .as_str()
         .context("no current scene")?;
-    let find = json!({"sceneName": scene, "sourceName": SOURCE});
-    if let Ok(item) = request(ws, "GetSceneItemId", find)? {
-        let id = &item["sceneItemId"];
-        must(
-            ws,
-            "SetSceneItemEnabled",
-            json!({"sceneName": scene, "sceneItemId": id, "sceneItemEnabled": true}),
-        )?;
-        return Ok(());
-    }
     let add = json!({"sceneName": scene, "sourceName": SOURCE, "sceneItemEnabled": true});
-    if request(ws, "CreateSceneItem", add)?.is_ok() {
+    if toggle(ws, scene, true)? > 0 || request(ws, "CreateSceneItem", add)?.is_ok() {
         must(
             ws,
             "SetInputSettings",
             json!({"inputName": SOURCE, "inputSettings": {"text": text}}),
         )?;
-        return Ok(());
+        return Ok(true);
     }
     let settings = json!({
         "text": text,
@@ -199,7 +236,7 @@ fn show(obs: &Obs) -> Result<()> {
         "CreateInput",
         json!({"sceneName": scene, "inputName": SOURCE, "inputKind": TEXT_KIND, "inputSettings": settings, "sceneItemEnabled": true}),
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn identify(ws: &mut Ws, password: &str) -> Result<()> {
@@ -264,34 +301,84 @@ fn recv(ws: &mut Ws) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        net::TcpListener,
-        sync::{Arc, Mutex},
-        time::Instant,
-    };
+    use std::{net::TcpListener, sync::Arc, time::Instant};
 
-    /// (scene, item id, source name, enabled)
-    type Items = Vec<(&'static str, u64, &'static str, bool)>;
+    /// A fake OBS with a password; its current scene is "Cam". Every reply follows a stale one.
+    /// Changes: "Locked" refuses them, "Broken" drops the connection, "Flaky" does so once.
+    /// Creating the source takes a while.
+    #[derive(Default)]
+    struct Fake {
+        /// (scene or group, item id, source name, enabled); the source "Group" is a group.
+        items: Vec<(&'static str, u64, &'static str, bool)>,
+        text: String,
+        flaked: bool,
+        /// Drops new connections.
+        down: bool,
+    }
 
-    /// A fake OBS with a password. Its current scene is "Cam", every reply follows a stale one, the
-    /// scene "Locked" refuses changes, "Broken" drops the connection, and creating takes a while.
-    fn fake_obs(items: Items) -> (Obs, Arc<Mutex<Items>>) {
+    impl Fake {
+        /// None when OBS refuses the request.
+        fn reply(&mut self, kind: &str, data: &Value) -> Option<Value> {
+            let scene = data["sceneName"].as_str().unwrap_or_default();
+            match kind {
+                "GetCurrentProgramScene" => Some(json!({"currentProgramSceneName": "Cam"})),
+                "GetSceneList" => {
+                    let scenes = ["Broken", "Flaky", "Locked", "Cam", "Other"];
+                    Some(json!({"scenes": scenes.map(|s| json!({"sceneName": s}))}))
+                }
+                "GetSceneItemList" | "GetGroupSceneItemList" => {
+                    let here = self.items.iter().filter(|i| i.0 == scene);
+                    let here = here.map(|i| json!({"sceneItemId": i.1, "sourceName": i.2, "isGroup": i.2 == "Group"}));
+                    let right_kind = (scene == "Group") == (kind == "GetGroupSceneItemList");
+                    right_kind.then(|| json!({"sceneItems": here.collect::<Vec<_>>()}))
+                }
+                "SetSceneItemEnabled" if scene != "Locked" => {
+                    let mut items = self.items.iter_mut();
+                    let item = items.find(|i| i.0 == scene && data["sceneItemId"] == i.1)?;
+                    item.3 = data["sceneItemEnabled"] == true;
+                    Some(Value::Null)
+                }
+                "CreateInput" => {
+                    self.items.push(("Cam", 7, SOURCE, true));
+                    self.text = data["inputSettings"]["text"].as_str()?.into();
+                    Some(json!({"sceneItemId": 7}))
+                }
+                "SetInputSettings" => {
+                    self.text = data["inputSettings"]["text"].as_str()?.into();
+                    Some(Value::Null)
+                }
+                _ => None,
+            }
+        }
+
+        /// Ids of the enabled items.
+        fn on(&self) -> Vec<u64> {
+            self.items.iter().filter(|i| i.3).map(|i| i.1).collect()
+        }
+    }
+
+    fn fake_obs(items: Vec<(&'static str, u64, &'static str, bool)>) -> (Obs, Arc<Shared<Fake>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // A hostname, not an IP address.
         let addr = format!("localhost:{}", listener.local_addr().unwrap().port());
-        let items = Arc::new(Mutex::new(items));
-        let shared = items.clone();
+        let fake = Arc::new(Shared::default());
+        fake.set(Fake {
+            items,
+            ..Default::default()
+        });
+        let shared = fake.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut ws = tungstenite::accept(stream.unwrap()).unwrap();
-                serve(&mut ws, &items);
+                if !fake.lock().down {
+                    serve(&mut tungstenite::accept(stream.unwrap()).unwrap(), &fake);
+                }
             }
         });
         let (password, text) = ("pw".into(), "hi".into());
         (Obs { addr, password, text }, shared)
     }
 
-    fn serve(ws: &mut Ws, items: &Mutex<Items>) {
+    fn serve(ws: &mut Ws, fake: &Shared<Fake>) {
         let send = |ws: &mut Ws, v: Value| ws.send(Message::text(v.to_string())).unwrap();
         let auth = json!({"challenge": "c", "salt": "s"});
         send(ws, json!({"op": 0, "d": {"rpcVersion": 1, "authentication": auth}}));
@@ -300,96 +387,100 @@ mod tests {
         send(ws, json!({"op": 2, "d": {}}));
         while let Ok(req) = recv(ws) {
             let (kind, data) = (req["d"]["requestType"].as_str().unwrap(), &req["d"]["requestData"]);
-            let scene = data["sceneName"].as_str().unwrap_or_default();
             if kind == "CreateInput" {
                 std::thread::sleep(Duration::from_millis(300));
             }
-            let mut items = items.lock().unwrap();
-            let reply = match kind {
-                "GetCurrentProgramScene" => Some(json!({"currentProgramSceneName": "Cam"})),
-                "GetSceneList" => {
-                    let scenes = ["Broken", "Locked", "Cam", "Other"].map(|s| json!({"sceneName": s}));
-                    Some(json!({"scenes": scenes}))
+            let reply = {
+                let mut fake = fake.lock();
+                if kind == "SetSceneItemEnabled"
+                    && (data["sceneName"] == "Broken"
+                        || data["sceneName"] == "Flaky" && !std::mem::replace(&mut fake.flaked, true))
+                {
+                    return;
                 }
-                "GetSceneItemId" => items
-                    .iter()
-                    .find(|i| i.0 == scene && i.2 == data["sourceName"])
-                    .map(|i| json!({"sceneItemId": i.1})),
-                "GetSceneItemList" => {
-                    let found = items.iter().filter(|i| i.0 == scene);
-                    let found: Vec<_> = found.map(|i| json!({"sceneItemId": i.1, "sourceName": i.2})).collect();
-                    Some(json!({"sceneItems": found}))
-                }
-                "SetSceneItemEnabled" if scene == "Broken" => return,
-                "SetSceneItemEnabled" => items
-                    .iter_mut()
-                    .find(|i| i.0 == scene && i.1 == data["sceneItemId"] && scene != "Locked")
-                    .map(|i| {
-                        i.3 = data["sceneItemEnabled"] == true;
-                        Value::Null
-                    }),
-                "CreateInput" => {
-                    items.push(("Cam", 7, SOURCE, true));
-                    Some(json!({"sceneItemId": 7}))
-                }
-                _ => None,
+                fake.reply(kind, data)
             };
-            let stale = json!({"sceneItemId": 99, "currentProgramSceneName": "Old", "scenes": [], "sceneItems": []});
-            send(
-                ws,
-                json!({"op": 7, "d": {"requestId": "old", "requestStatus": {"result": true}, "responseData": stale}}),
-            );
-            let status = json!({"result": reply.is_some()});
-            send(
-                ws,
-                json!({"op": 7, "d": {"requestId": req["d"]["requestId"], "requestStatus": status, "responseData": reply}}),
-            );
+            let stale = json!({"currentProgramSceneName": "Old", "scenes": [], "sceneItems": []});
+            for (id, ok, data) in [
+                (&json!("old"), true, Some(stale)),
+                (&req["d"]["requestId"], reply.is_some(), reply),
+            ] {
+                send(
+                    ws,
+                    json!({"op": 7, "d": {"requestId": id, "requestStatus": {"result": ok}, "responseData": data}}),
+                );
+            }
         }
     }
 
     #[test]
-    fn creates_hides_and_shows_again() {
-        let (obs, items) = fake_obs(vec![]);
-        for (job, on) in [(show as fn(&Obs) -> _, true), (hide, false), (show, true)] {
-            job(&obs).unwrap();
-            assert_eq!(*items.lock().unwrap(), [("Cam", 7, SOURCE, on)]);
-        }
+    fn creates_hides_and_shows_again_with_new_text() {
+        let (mut obs, fake) = fake_obs(vec![]);
+        assert!(show(&obs).unwrap());
+        assert_eq!(fake.lock().on(), [7]);
+        assert_eq!(fake.lock().text, "hi");
+        assert!(hide(&obs).unwrap());
+        assert!(fake.lock().on().is_empty());
+        obs.text = "new".into();
+        assert!(show(&obs).unwrap());
+        assert_eq!(fake.lock().on(), [7]);
+        assert_eq!(fake.lock().text, "new");
     }
 
-    /// Every copy goes, also in the scenes after one that refuses or drops the connection; other
-    /// sources stay.
+    /// Every copy goes, also in a group and in the scenes after one that refuses or drops the
+    /// connection; other sources stay.
     #[test]
     fn hides_every_copy_in_every_scene() {
-        let (obs, items) = fake_obs(vec![
+        let (obs, fake) = fake_obs(vec![
             ("Broken", 1, SOURCE, true),
-            ("Locked", 2, SOURCE, true),
-            ("Cam", 3, SOURCE, true),
-            ("Cam", 4, "Camera", true),
-            ("Cam", 5, SOURCE, true),
-            ("Other", 6, SOURCE, true),
+            ("Flaky", 2, SOURCE, true),
+            ("Locked", 3, SOURCE, true),
+            ("Cam", 4, SOURCE, true),
+            ("Cam", 5, "Camera", true),
+            ("Cam", 6, "Group", true),
+            ("Group", 7, SOURCE, true),
+            ("Group", 8, "Logo", true),
+            ("Cam", 9, SOURCE, true),
+            ("Other", 10, SOURCE, true),
         ]);
-        hide(&obs).unwrap();
-        let on: Vec<_> = items.lock().unwrap().iter().filter(|i| i.3).map(|i| i.1).collect();
-        assert_eq!(on, [1, 2, 4]);
+        assert!(hide(&obs).is_err(), "the broken scene has to be tried again");
+        assert_eq!(fake.lock().on(), [1, 3, 5, 6, 8]);
+        // The next recording turns the copies in the current scene on again instead of adding one.
+        show(&obs).unwrap();
+        assert_eq!(fake.lock().on(), [1, 3, 4, 5, 6, 7, 8, 9]);
     }
 
-    /// A recording that fails at once, or an app that quits while recording: neither leaves the
-    /// watermark on, and neither waits for OBS on the recording thread.
+    /// The worker and its state are shared by the process, so this is one test.
     #[test]
-    fn finish_leaves_nothing_on() {
-        for quit in [false, true] {
-            let (obs, items) = fake_obs(vec![]);
-            let start = Instant::now();
-            let watermark = Watermark::show(obs);
-            if quit {
-                std::mem::forget(watermark);
-            } else {
-                drop(watermark);
-            }
-            assert!(start.elapsed() < Duration::from_millis(200));
-            finish();
-            assert_eq!(*items.lock().unwrap(), [("Cam", 7, SOURCE, false)]);
+    fn nothing_stays_on() {
+        // A recording that fails at once; it doesn't wait for OBS.
+        let (obs, fake) = fake_obs(vec![]);
+        let start = Instant::now();
+        drop(Watermark::show(obs.clone()));
+        assert!(start.elapsed() < Duration::from_millis(200));
+        wait();
+        assert_eq!(fake.lock().items, [("Cam", 7, SOURCE, false)]);
+
+        // OBS is away when the recording ends: hidden once it is back.
+        let watermark = Watermark::show(obs.clone());
+        wait();
+        fake.lock().down = true;
+        drop(watermark);
+        wait();
+        assert_eq!(fake.lock().on(), [7]);
+        fake.lock().down = false;
+        while !fake.lock().on().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "never hidden");
+            std::thread::sleep(Duration::from_millis(20));
         }
+
+        // Quit while recording skips `Drop`; a recording that starts meanwhile shows nothing.
+        std::mem::forget(Watermark::show(obs.clone()));
+        finish();
+        assert!(fake.lock().on().is_empty());
+        std::mem::forget(Watermark::show(obs));
+        wait();
+        assert!(fake.lock().on().is_empty());
     }
 
     #[test]
@@ -397,6 +488,6 @@ mod tests {
         // Port 1: a just-freed port could already belong to another test.
         let addr = "127.0.0.1:1".to_string();
         let (password, text) = Default::default();
-        show(&Obs { addr, password, text }).unwrap();
+        assert!(!show(&Obs { addr, password, text }).unwrap());
     }
 }
