@@ -62,6 +62,7 @@ enum Pick {
     Llm(String),
     Server(String),
     Never(String),
+    Watermark(bool),
 }
 
 /// "Never record <app>" (`record: false`) or its undo: moves the app's shown name ("Vivaldi
@@ -276,6 +277,14 @@ fn entries(store: &Store) -> Vec<Row> {
             .map(|m| (m.clone(), same(&m), Pick::Llm(m)))
             .collect();
         rows.push(Row::Choice("Notes model", notes));
+        let on = cfg.watermark();
+        rows.push(Row::Choice(
+            "Camera watermark",
+            vec![
+                ("Off".into(), !on, Pick::Watermark(false)),
+                ("Through OBS Virtual Camera".into(), on, Pick::Watermark(true)),
+            ],
+        ));
         let shortcut = crate::dictate::label(&state().shortcut.lock());
         rows.push(Row::Dictation(if shortcut.is_empty() {
             "Set up dictation…".into()
@@ -385,6 +394,10 @@ fn pick(pick: Pick) {
             state().server_models.lock().clear();
         }
         Pick::Never(app) => set_recorded(&cfg, app, false),
+        // Takes effect with the next recording.
+        Pick::Watermark(on) => {
+            let _ = crate::config::set_setting(&cfg.root, "watermark", on.into());
+        }
     }
 }
 

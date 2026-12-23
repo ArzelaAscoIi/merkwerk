@@ -121,6 +121,38 @@ impl Config {
         }
     }
 
+    /// "merkwerk is transcribing" over the camera through OBS while recording: `MERKWERK_WATERMARK`
+    /// (0 or 1), else the menu choice, else off.
+    pub fn watermark(&self) -> bool {
+        match std::env::var("MERKWERK_WATERMARK").ok().as_deref() {
+            Some("0") => false,
+            Some(_) => true,
+            None => setting(&self.root, "watermark")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    /// The watermark's text: settings.json `watermark_text`, else the default.
+    pub fn watermark_text(&self) -> String {
+        chosen(
+            &self.root,
+            "MERKWERK_WATERMARK_TEXT",
+            "watermark_text",
+            "merkwerk is transcribing this call",
+        )
+    }
+
+    /// obs-websocket address for the camera watermark: `MERKWERK_OBS` (host:port), else OBS's default.
+    pub fn obs_addr(&self) -> String {
+        chosen(&self.root, "MERKWERK_OBS", "obs", "127.0.0.1:4455")
+    }
+
+    /// obs-websocket password: `MERKWERK_OBS_PASSWORD`, else settings.json `obs_password`, else none.
+    pub fn obs_password(&self) -> String {
+        chosen(&self.root, "MERKWERK_OBS_PASSWORD", "obs_password", "")
+    }
+
     /// OpenAI-compatible model list (`GET /v1/models`) of the notes server.
     pub fn models_url(&self) -> Option<String> {
         let url = self.llm_url();

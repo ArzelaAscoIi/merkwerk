@@ -19,7 +19,7 @@ use objc2_app_kit::{
     NSStatusBar, NSStatusItem, NSStatusWindowLevel, NSTextAlignment, NSTextField, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string};
+use objc2_foundation::{NSData, NSNotification, NSPoint, NSRect, NSSize, NSString, NSTimer, ns_string};
 use objc2_web_kit::{
     WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView, WKWebViewConfiguration,
 };
@@ -142,6 +142,12 @@ define_class!(
         fn should_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
             open_notes(MainThreadMarker::from(self));
             true
+        }
+
+        /// Quit ends in `exit()`, which never drops the running recording's watermark.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            crate::obs::finish();
         }
 
         #[unsafe(method(applicationDockMenu:))]

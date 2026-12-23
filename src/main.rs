@@ -6,6 +6,7 @@ mod dictate;
 mod mcp;
 mod models;
 mod notes;
+mod obs;
 mod platform;
 mod session;
 mod setup;
@@ -149,6 +150,7 @@ fn watch(cfg: &Config, store: &Store, state: &Arc<AppState>) -> Result<()> {
     thread::spawn(move || {
         if let Err(e) = watch_loop(&c, &s, &st) {
             eprintln!("{e:#}");
+            obs::finish();
             std::process::exit(1);
         }
     });
@@ -239,7 +241,10 @@ fn record(cfg: &Config, store: &Store, state: &Arc<AppState>, title: &str) -> Re
         flag.store(true, Ordering::Relaxed);
     });
     eprintln!("press Enter to stop");
-    let rec = session::record(cfg, store, state, title, None, || stop.load(Ordering::Relaxed))?;
+    let rec = session::record(cfg, store, state, title, None, || stop.load(Ordering::Relaxed));
+    // Before the `?`: a failed recording ends the process.
+    obs::finish();
+    let rec = rec?;
     eprintln!("stopped, finishing transcription ...");
     rec.finish(cfg, store)
 }
